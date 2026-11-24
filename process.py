@@ -14,12 +14,24 @@ This stage:
   5. reports cross-modal retrieval on held-out participants, against chance, a
      >= 20 s misalignment control and an untrained (random-weight) encoder.
 
+Run 2 changes (after run 1 overfitted from about epoch 12 and shipped the
+last-epoch weights):
+  * a "selection" group of pre-training participants (never trained on) picks
+    the checkpoint and stops training early; encoders.pt is the best epoch,
+    encoders_last.pt the last one. Validation participants stay untouched;
+  * augmentation: shared random time shift of both windows, EEG channel dropout,
+    peripheral modality dropout; stronger weight decay;
+  * day 2 added (run 1 loaded all of day 1 in 75 s), 64 windows per participant
+    block (more negatives per query);
+  * ablation diagnostics: retrieval with each body signal / the eye-adjacent EEG
+    channels removed, to show what the matching relies on.
+
 No label is used for training. labels_train.csv is read only to (a) exclude the
 held-out TESTSUBJECT participants and (b) attach the video identifier to each
 window, which Stage 2 needs for its splits.
 
 Outputs in out_dir: config.json, split.json, windows_index.csv, metrics.csv,
-training_curves.png, encoders.pt, encoders_init.pt, retrieval.json,
+training_curves.png, encoders.pt (best epoch), encoders_last.pt, encoders_init.pt, retrieval.json,
 retrieval_per_participant.csv, embeddings.npz, summary.json, run.log.
 """
 
@@ -58,8 +70,9 @@ CONFIG = {
     "seed": 0,
     # Data selection
     "source": "PREPROCESSED",          # falls back to CURATED only if absent
-    "use_day2": False,
+    "use_day2": True,                  # run 1 loaded all 580 day-1 files in 75 s (~1 GB/s)
     "use_resting": True,               # resting-state windows are train-only
+    "eval_days": [1],                  # retrieval reported on day-1 video windows (comparable to run 1)
     "video_start_marker_min": 10100,   # markers.csv: >= 10100 are video starts
     # The 62 electrodes of the record maps (T9/T10 of the loader fallback are absent).
     "eeg_channels": [
@@ -103,19 +116,31 @@ CONFIG = {
     "temperature_init": 0.07,
     # Optimisation / batching (K participants x M windows per batch)
     "K_participants": 16,
-    "M_windows": 32,
+    "M_windows": 64,                   # run 1: 32 -> only ~31 negatives per query vs ~170 at evaluation
     "min_chunk": 8,
     "mask_same_trial": False,          # True: also drop non-overlapping same-video negatives
     "lr": 1e-3,
-    "weight_decay": 1e-2,
+    "weight_decay": 5e-2,              # run 1: 1e-2, overfitted from about epoch 12
     "warmup_steps": 100,
     "grad_clip": 1.0,
     "max_epochs": 60,
+    # Augmentation (training batches only)
+    "augment": True,
+    "aug_jitter_s": 1.0,               # shift EEG and body windows together by up to +/- 1 s
+    "aug_chan_drop": 0.1,              # zero each EEG channel with this probability
+    "aug_mod_drop": 0.25,              # mask each body signal with this probability (>= 1 kept)
+    # Checkpoint selection / early stopping on "selection" participants (taken from
+    # the pre-training side, never trained on; validation participants stay untouched)
+    "sel_frac": 0.1,
+    "patience_epochs": 10,
+    "min_delta": 1e-3,                 # on the mean rank percentile (lower is better)
     # Splits and evaluation
     "val_frac": 0.2,
     "misalign_shift_s": 20.0,
     "recall_ks": [1, 5],
     "save_embeddings": True,
+    # Ablation: electrodes nearest the eyes (blink / eye-movement artefacts)
+    "ablate_eeg_frontal": ["Fp1", "Fp2", "AF7", "AF3", "AF4", "AF8", "F9", "F10", "F7", "F8"],
     # Time budget (the GPU job is killed at 1 h)
     "time_budget_s": 50 * 60,
     "load_budget_frac": 0.4,
@@ -907,26 +932,64 @@ class WindowStore:
         self.w_video_task = (idx["task"] == "emotion-video").to_numpy()
         self.w_trial_onset = idx["trial_onset_s"].to_numpy(float)
         self.w_offset = idx["win_offset_s"].to_numpy(float)
+        # Common time grid of the two rates (1/25 s for 125 / 50 Hz): a shift of k grid
+        # steps moves EEG by k*se and peripheral by k*sp samples, keeping them aligned.
+        self.g = math.gcd(int(cfg["eeg_fs"]), int(cfg["periph_fs"]))
+        self.se, self.sp = int(cfg["eeg_fs"]) // self.g, int(cfg["periph_fs"]) // self.g
 
-    def batch(self, idx: np.ndarray):
-        """float32 arrays (EEG [B,C,Le], peripheral [B,M,Lp] zeroed where masked, mask [B,M])."""
+    def batch(self, idx: np.ndarray, rng=None, drop_mods=None, drop_ch=None):
+        """float32 arrays (EEG [B,C,Le], peripheral [B,M,Lp] zeroed where masked,
+        mask [B,M]) and the per-window time shift in seconds.
+
+        rng (training only) enables augmentation: both windows shifted by the same
+        random amount, kept inside the trial's stored segment (so EEG stays inside the
+        video); EEG channel dropout; body-signal dropout keeping at least one signal.
+        drop_mods / drop_ch (evaluation ablations): body signals / EEG channel indices
+        removed from every window."""
+        cfg = self.cfg
         B = len(idx)
-        eeg = np.empty((B, len(self.cfg["eeg_channels"]), self.Le), np.float32)
+        eeg = np.empty((B, len(cfg["eeg_channels"]), self.Le), np.float32)
         per = np.empty((B, len(self.cols), self.Lp), np.float32)
+        shift = np.zeros(B)
+        kj = int(round(cfg["aug_jitter_s"] * self.g)) if rng is not None else 0
         for b, i in enumerate(idx):
             s, e, p = self.w_seg[i], self.w_eoff[i], self.w_poff[i]
+            if kj:
+                lo = max(-kj, -(e // self.se), -(p // self.sp))
+                hi = min(kj, (self.seg_eeg[s].shape[1] - self.Le - e) // self.se,
+                         (self.seg_per[s].shape[1] - self.Lp - p) // self.sp)
+                if hi > lo:
+                    k = int(rng.integers(lo, hi + 1))
+                    e, p = e + k * self.se, p + k * self.sp
+                    shift[b] = k / self.g
             eeg[b] = self.seg_eeg[s][:, e:e + self.Le]
             per[b] = self.seg_per[s][self.cols, p:p + self.Lp]
-        mask = self.w_mask[idx][:, self.cols].astype(np.float32)
-        per *= mask[:, :, None]
-        return eeg, per, mask
+        mask = self.w_mask[idx][:, self.cols].copy()
+        for m in drop_mods or []:
+            if m in cfg["periph_modalities"]:
+                mask[:, cfg["periph_modalities"].index(m)] = False
+        if rng is not None and cfg["aug_mod_drop"] > 0:
+            keep = mask & (rng.random(mask.shape) >= cfg["aug_mod_drop"])
+            empty = ~keep.any(axis=1)
+            keep[empty] = mask[empty]
+            mask = keep
+        if rng is not None and cfg["aug_chan_drop"] > 0:
+            eeg *= rng.random((B, eeg.shape[1], 1)) >= cfg["aug_chan_drop"]
+        if drop_ch:
+            eeg[:, drop_ch, :] = 0.0
+        maskf = mask.astype(np.float32)
+        per *= maskf[:, :, None]
+        return eeg, per, maskf, shift
 
-    def valid(self, idx: np.ndarray) -> np.ndarray:
+    def valid(self, idx: np.ndarray, shift: np.ndarray | None = None) -> np.ndarray:
         """Candidate matrix [EEG i, peripheral j]: same participant, and not a
-        time-overlapping window of the same recording (false negatives). Diagonal True."""
+        time-overlapping window of the same recording (false negatives). Diagonal True.
+        `shift` (seconds) are the augmentation shifts actually applied to each window."""
         We, Wp = self.cfg["eeg_win_s"], self.cfg["periph_win_s"]
         pid, rec = self.w_pid[idx], self.w_rec[idx]
         te, tp = self.w_te[idx], self.w_tp[idx]
+        if shift is not None:
+            te, tp = te + shift, tp + shift
         same_p = pid[:, None] == pid[None, :]
         overlap = (rec[:, None] == rec[None, :]) & (te[:, None] < tp[None, :] + Wp) & (tp[None, :] < te[:, None] + We)
         if self.cfg["mask_same_trial"]:      # optional: no negatives from the same video
@@ -1061,20 +1124,22 @@ def make_batches(idx_by_pid: dict, K: int, M: int, min_chunk: int, rng) -> list[
     return [np.concatenate(chunks[i:i + K]) for i in range(0, len(chunks), K)]
 
 
-def _to_dev(store: WindowStore, idx, device):
-    eeg, per, mask = store.batch(idx)
+def _to_dev(store: WindowStore, idx, device, **batch_kw):
+    eeg, per, mask, shift = store.batch(idx, **batch_kw)
     return (torch.from_numpy(eeg).to(device), torch.from_numpy(per).to(device),
-            torch.from_numpy(mask).to(device))
+            torch.from_numpy(mask).to(device), shift)
 
 
 @torch.no_grad()
-def embed(model: ContrastiveModel, store: WindowStore, idx: np.ndarray, device, bs: int = 512) -> dict:
-    """Encoder features and L2-normalised projections for windows `idx` (eval mode)."""
+def embed(model: ContrastiveModel, store: WindowStore, idx: np.ndarray, device, bs: int = 512,
+          **batch_kw) -> dict:
+    """Encoder features and L2-normalised projections for windows `idx` (eval mode).
+    batch_kw: drop_mods / drop_ch ablations (see WindowStore.batch)."""
     model.eval()
     out = {k: [] for k in ("fe", "fp", "ze", "zp")}
     amp = device.type == "cuda"
     for s in range(0, len(idx), bs):
-        eeg, per, mask = _to_dev(store, idx[s:s + bs], device)
+        eeg, per, mask, _ = _to_dev(store, idx[s:s + bs], device, **batch_kw)
         with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp):
             fe, fp, ze, zp = model(eeg, per, mask)
         for k, v in zip(("fe", "fp", "ze", "zp"), (fe, fp, ze, zp)):
@@ -1165,15 +1230,27 @@ def _save_checkpoint(model: ContrastiveModel, cfg: dict, path: Path, epoch: int,
     os.replace(tmp, path)        # atomic: a killed job never leaves a half-written file
 
 
+def _mean_rank(r: dict):
+    """Mean of the two directions' rank percentiles (lower is better), or None."""
+    v = [r[k] for k in ("e2p_rank_pct", "p2e_rank_pct") if r.get(k) is not None]
+    return float(np.mean(v)) if v else None
+
+
 def train(model: ContrastiveModel, store: WindowStore, train_by_pid: dict, val_by_pid: dict,
-          val_video_idx: np.ndarray, cfg: dict, device, out_dir: Path, deadline: float) -> dict:
-    """AdamW + warmup/cosine, bf16 autocast on CUDA, K x M participant batches.
+          val_video_idx: np.ndarray, sel_video_idx: np.ndarray, cfg: dict, device, out_dir: Path,
+          deadline: float) -> dict:
+    """AdamW + warmup/cosine, bf16 autocast on CUDA, K x M participant batches,
+    optional augmentation.
 
     The cosine horizon is max_epochs until epoch 1 has been timed, then shrunk to
-    the number of epochs that fit before `deadline`. Validation loss and recall
-    are logged each epoch to metrics.csv and the checkpoint is rewritten each epoch.
+    the number of epochs that fit before `deadline`. Each epoch logs validation
+    loss/recall and the selection participants' rank percentile to metrics.csv.
+    encoders_last.pt is rewritten every epoch; encoders.pt only when the selection
+    score improves (every epoch if there are no selection participants). Training
+    stops after `patience_epochs` epochs without improvement.
     """
     rng = np.random.default_rng(cfg["seed"])
+    aug_rng = np.random.default_rng(cfg["seed"] + 2) if cfg["augment"] else None
     decay = [p for p in model.parameters() if p.ndim > 1]
     no_decay = [p for p in model.parameters() if p.ndim <= 1]
     opt = torch.optim.AdamW([{"params": decay, "weight_decay": cfg["weight_decay"]},
@@ -1184,9 +1261,11 @@ def train(model: ContrastiveModel, store: WindowStore, train_by_pid: dict, val_b
     steps_per_epoch = len(make_batches(train_by_pid, K, M, cfg["min_chunk"], np.random.default_rng(0)))
     planned_epochs = cfg["max_epochs"]
     total_steps = max(1, planned_epochs * steps_per_epoch)
-    step, history, stopped = 0, [], False
+    step, history, stopped, early = 0, [], False, False
+    best_score, best_epoch, best_state = float("inf"), 0, None
     t_train = time.time()
-    log.info("training: %d steps/epoch, up to %d epochs, %d val batches", steps_per_epoch, planned_epochs, len(val_batches))
+    log.info("training: %d steps/epoch, up to %d epochs, %d val batches, %d selection windows, augment=%s",
+             steps_per_epoch, planned_epochs, len(val_batches), len(sel_video_idx), cfg["augment"])
 
     def lr_at(s):
         warm = min(1.0, (s + 1) / max(1, cfg["warmup_steps"]))
@@ -1204,8 +1283,8 @@ def train(model: ContrastiveModel, store: WindowStore, train_by_pid: dict, val_b
                 break
             for g in opt.param_groups:
                 g["lr"] = lr_at(step)
-            eeg, per, mask = _to_dev(store, idx, device)
-            valid = torch.from_numpy(store.valid(idx)).to(device)
+            eeg, per, mask, shift = _to_dev(store, idx, device, rng=aug_rng)
+            valid = torch.from_numpy(store.valid(idx, shift)).to(device)
             with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp):
                 _, _, ze, zp = model(eeg, per, mask)
             loss = info_nce_masked(ze, zp, model.logit_scale, valid)
@@ -1223,32 +1302,48 @@ def train(model: ContrastiveModel, store: WindowStore, train_by_pid: dict, val_b
         with torch.no_grad():
             vl = []
             for idx in val_batches:
-                eeg, per, mask = _to_dev(store, idx, device)
+                eeg, per, mask, _ = _to_dev(store, idx, device)
                 valid = torch.from_numpy(store.valid(idx)).to(device)
                 with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp):
                     _, _, ze, zp = model(eeg, per, mask)
                 vl.append(float(info_nce_masked(ze, zp, model.logit_scale, valid).item()))
-        ret = {}
+        ret, sel = {}, {}
         if len(val_video_idx):
             ret, _ = evaluate_retrieval(store, val_video_idx, embed(model, store, val_video_idx, device), cfg,
                                         misaligned=False)
+        if len(sel_video_idx):
+            sel, _ = evaluate_retrieval(store, sel_video_idx, embed(model, store, sel_video_idx, device), cfg,
+                                        misaligned=False)
+        score = _mean_rank(sel)
+        improved = score is None or score < best_score - cfg["min_delta"]
+        if improved:
+            best_score = score if score is not None else best_score
+            best_epoch = epoch
+            best_state = copy.deepcopy(model.state_dict())
         row = {"epoch": epoch, "partial_epoch": stopped, "steps": step,
                "train_loss": float(np.mean(losses)) if losses else float("nan"),
                "val_loss": float(np.mean(vl)) if vl else float("nan"),
                "val_R@1_e2p": ret.get("e2p_R@1"), "val_R@5_e2p": ret.get("e2p_R@5"),
                "val_R@1_p2e": ret.get("p2e_R@1"), "val_R@5_p2e": ret.get("p2e_R@5"),
                "val_chance_R@1": ret.get("e2p_chance_R@1"), "val_chance_R@5": ret.get("e2p_chance_R@5"),
+               "val_rank_pct": _mean_rank(ret), "sel_rank_pct": score,
+               "sel_R@1_e2p": sel.get("e2p_R@1"), "best_epoch": best_epoch,
                "temperature": float(1.0 / model.logit_scale.exp().item()),
                "lr": lr_at(max(0, step - 1)), "epoch_s": time.time() - t_ep,
                "elapsed_train_s": time.time() - t_train}
         history.append(row)
         pd.DataFrame(history).to_csv(out_dir / "metrics.csv", index=False)
-        _save_checkpoint(model, cfg, out_dir / "encoders.pt", epoch)
-        log.info("epoch %d: train %.4f | val %.4f | val R@1 e2p %s p2e %s (chance %s) | T=%.3f | %.1f s",
-                 epoch, row["train_loss"], row["val_loss"],
-                 *(f"{row[k]:.3f}" if row[k] is not None else "n/a"
-                   for k in ("val_R@1_e2p", "val_R@1_p2e", "val_chance_R@1")),
-                 row["temperature"], row["epoch_s"])
+        _save_checkpoint(model, cfg, out_dir / "encoders_last.pt", epoch)
+        if improved:
+            _save_checkpoint(model, cfg, out_dir / "encoders.pt", epoch,
+                             {"selected_by": "selection-participant mean rank percentile" if score is not None
+                              else "last epoch (no selection participants)", "selection_rank_pct": score})
+        fmt = lambda v: f"{v:.3f}" if v is not None else "n/a"
+        log.info("epoch %d: train %.4f | val %.4f | val R@1 e2p %s p2e %s (chance %s) rank%% %s | "
+                 "selection rank%% %s%s | T=%.3f | %.1f s",
+                 epoch, row["train_loss"], row["val_loss"], fmt(row["val_R@1_e2p"]), fmt(row["val_R@1_p2e"]),
+                 fmt(row["val_chance_R@1"]), fmt(row["val_rank_pct"]), fmt(score),
+                 " (best)" if improved and score is not None else "", row["temperature"], row["epoch_s"])
         if epoch == 1 and not stopped:
             fit = int((deadline - time.time()) // max(row["epoch_s"], 1e-3))
             planned_epochs = max(1, min(cfg["max_epochs"], 1 + fit))
@@ -1257,8 +1352,16 @@ def train(model: ContrastiveModel, store: WindowStore, train_by_pid: dict, val_b
         if stopped:
             log.warning("time budget reached during epoch %d: stopping training", epoch)
             break
+        if score is not None and epoch - best_epoch >= cfg["patience_epochs"]:
+            early = True
+            log.info("early stopping: no selection improvement for %d epochs (best epoch %d, rank%% %.4f)",
+                     cfg["patience_epochs"], best_epoch, best_score)
+            break
     return {"history": history, "epochs_done": len(history), "stopped_by_budget": stopped or
-            (len(history) < cfg["max_epochs"] and time.time() > deadline),
+            (not early and len(history) < cfg["max_epochs"] and time.time() > deadline),
+            "early_stopped": early, "best_epoch": best_epoch,
+            "best_selection_rank_pct": best_score if np.isfinite(best_score) else None,
+            "best_state": best_state,
             "planned_epochs": planned_epochs, "steps": step, "train_s": time.time() - t_train}
 
 
@@ -1271,7 +1374,7 @@ def _plot_curves(history: list[dict], out_dir: Path) -> bool:
         log.info("matplotlib unavailable: skipping training_curves.png")
         return False
     h = pd.DataFrame(history)
-    fig, ax = plt.subplots(1, 2, figsize=(10, 3.6))
+    fig, ax = plt.subplots(1, 3, figsize=(15, 3.6))
     ax[0].plot(h.epoch, h.train_loss, "o-", label="train")
     ax[0].plot(h.epoch, h.val_loss, "o-", label="validation")
     ax[0].set(xlabel="epoch", ylabel="masked InfoNCE", title="Loss")
@@ -1286,6 +1389,15 @@ def _plot_curves(history: list[dict], out_dir: Path) -> bool:
     ax[1].set(xlabel="epoch", ylabel="recall (validation participants)", title="Within-participant retrieval")
     if ax[1].get_legend_handles_labels()[0]:
         ax[1].legend(fontsize="small")
+    for col, lab in (("sel_rank_pct", "selection (picks checkpoint)"), ("val_rank_pct", "validation")):
+        if col in h and h[col].notna().any():
+            ax[2].plot(h.epoch, h[col], "o-", label=lab)
+    ax[2].axhline(0.5, ls="--", color="gray", label="chance")
+    best = int(h["best_epoch"].iloc[-1]) if "best_epoch" in h and len(h) else 0
+    if best:
+        ax[2].axvline(best, ls=":", color="black", label=f"saved epoch {best}")
+    ax[2].set(xlabel="epoch", ylabel="rank percentile (lower = better)", title="Retrieval rank")
+    ax[2].legend(fontsize="small")
     fig.tight_layout()
     fig.savefig(out_dir / "training_curves.png", dpi=120)
     plt.close(fig)
@@ -1345,16 +1457,31 @@ def _run(data_dir: Path, out_dir: Path, cfg: dict, t_start: float, summary: dict
     summary.update({"mode": mode, "torch_version": torch.__version__, "discovery": disc})
 
     # ---- participant split (before loading, from discovered participants) -----
-    pids = sorted({r["participant_id"] for r in recs}, key=_pid_key)
+    # Split over participants with eval-day recordings, exactly as in run 1 (day 1 only),
+    # so the validation list does not change when day 2 is added; participants seen only
+    # on other days have no evaluation windows and go to pre-training.
+    pids = sorted({r["participant_id"] for r in recs if r["day"] in cfg["eval_days"]}, key=_pid_key)
+    extra_ids = sorted({r["participant_id"] for r in recs} - set(pids), key=_pid_key)
     perm = np.random.default_rng(cfg["seed"]).permutation(len(pids))
     n_val = max(1, int(round(cfg["val_frac"] * len(pids)))) if len(pids) > 1 else 0
-    val_ids = sorted((pids[i] for i in perm[:n_val]), key=_pid_key)
-    train_ids = sorted((pids[i] for i in perm[n_val:]), key=_pid_key)
+    val_ids = sorted((pids[i] for i in perm[:n_val]), key=_pid_key)     # identical to run 1
+    pool = sorted((pids[i] for i in perm[n_val:]), key=_pid_key)
+    n_sel = int(round(cfg["sel_frac"] * len(pids)))
+    n_sel = max(0, min(n_sel, len(pool) - 1))                          # keep >= 1 training participant
+    perm2 = np.random.default_rng(cfg["seed"] + 1).permutation(len(pool))
+    sel_ids = sorted((pool[i] for i in perm2[:n_sel]), key=_pid_key)
+    train_ids = sorted([pool[i] for i in perm2[n_sel:]] + extra_ids, key=_pid_key)
+    if extra_ids:
+        log.info("%d participant(s) without day %s recordings added to pretrain", len(extra_ids), cfg["eval_days"])
     _write_json(out_dir / "split.json", {
-        "seed": cfg["seed"], "val_frac": cfg["val_frac"], "pretrain": train_ids, "validation": val_ids,
+        "seed": cfg["seed"], "val_frac": cfg["val_frac"], "sel_frac": cfg["sel_frac"],
+        "pretrain": train_ids, "selection": sel_ids, "validation": val_ids,
         "excluded_testsubject": sorted(tables["test_ids"], key=_pid_key),
-        "note": "Participants split before loading; Stage 2 must reuse these lists."})
-    log.info("split: %d pretrain / %d validation participants", len(train_ids), len(val_ids))
+        "note": ("Participants split before loading. pretrain: encoder trained on them. selection: never "
+                 "trained on, used only to pick the checkpoint / stop early. validation: untouched by "
+                 "training and by checkpoint choice. Stage 2 must reuse these lists.")})
+    log.info("split: %d pretrain / %d selection / %d validation participants",
+             len(train_ids), len(sel_ids), len(val_ids))
 
     # ---- loading -----------------------------------------------------------------
     load_deadline = t_start + cfg["load_budget_frac"] * cfg["time_budget_s"]
@@ -1388,7 +1515,8 @@ def _run(data_dir: Path, out_dir: Path, cfg: dict, t_start: float, summary: dict
     del results
     if store.N == 0:
         raise RuntimeError("no usable windows after loading")
-    split_of = {p: "pretrain" for p in train_ids} | {p: "validation" for p in val_ids}
+    split_of = ({p: "pretrain" for p in train_ids} | {p: "selection" for p in sel_ids}
+                | {p: "validation" for p in val_ids})
     store.index.insert(1, "split", store.index["participant_id"].map(split_of))
     store.index.drop(columns=[c for c in store.index.columns if c.startswith("_")]).to_csv(
         out_dir / "windows_index.csv", index=False)
@@ -1404,16 +1532,24 @@ def _run(data_dir: Path, out_dir: Path, cfg: dict, t_start: float, summary: dict
                           "video_source": store.index["video_source"].value_counts().to_dict()}
 
     is_train = store.index["split"].eq("pretrain").to_numpy()
-    is_val = store.index["split"].eq("validation").to_numpy()
-    train_by_pid = {p: np.flatnonzero(is_train & (store.index["participant_id"].to_numpy() == p))
+    # Evaluation (validation loss, retrieval, checkpoint selection) uses eval_days only,
+    # so pools and chance levels stay comparable across runs with and without day 2.
+    in_eval = store.index["day"].isin(cfg["eval_days"]).to_numpy()
+    is_val = store.index["split"].eq("validation").to_numpy() & in_eval
+    is_sel = store.index["split"].eq("selection").to_numpy() & in_eval
+    pid_arr = store.index["participant_id"].to_numpy()
+    train_by_pid = {p: np.flatnonzero(is_train & (pid_arr == p))
                     for p in store.index.loc[is_train, "participant_id"].unique()}
-    val_by_pid = {p: np.flatnonzero(is_val & (store.index["participant_id"].to_numpy() == p))
+    val_by_pid = {p: np.flatnonzero(is_val & (pid_arr == p))
                   for p in store.index.loc[is_val, "participant_id"].unique()}
     val_video_idx = np.flatnonzero(is_val & store.w_video_task)
+    sel_video_idx = np.flatnonzero(is_sel & store.w_video_task)
     if not train_by_pid:
         raise RuntimeError("no pre-training windows (all loaded participants are in validation)")
     if not len(val_video_idx):
         log.warning("no validation emotion-video windows: retrieval metrics will be empty")
+    if not len(sel_video_idx):
+        log.warning("no selection participants: encoders.pt will be the last epoch, no early stopping")
 
     # ---- model -------------------------------------------------------------------
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -1432,9 +1568,17 @@ def _run(data_dir: Path, out_dir: Path, cfg: dict, t_start: float, summary: dict
     summary["parameters"] = n_par
 
     train_deadline = t_start + cfg["time_budget_s"] - cfg["eval_reserve_s"]
-    tr = train(model, store, train_by_pid, val_by_pid, val_video_idx, cfg, device, out_dir, train_deadline)
-    summary["training"] = {k: v for k, v in tr.items() if k != "history"}
+    tr = train(model, store, train_by_pid, val_by_pid, val_video_idx, sel_video_idx, cfg, device, out_dir,
+               train_deadline)
+    if tr["best_state"] is not None:
+        model.load_state_dict(tr["best_state"])     # everything below uses the selected epoch
+    summary["training"] = {k: v for k, v in tr.items() if k not in ("history", "best_state")}
     summary["training"]["final_epoch"] = tr["history"][-1] if tr["history"] else None
+    summary["training"]["saved_epoch"] = tr["history"][tr["best_epoch"] - 1] if tr["best_epoch"] else None
+    summary["training"]["checkpoints"] = {"encoders.pt": f"epoch {tr['best_epoch']} (selected)",
+                                          "encoders_last.pt": f"epoch {tr['epochs_done']} (last)"}
+    log.info("using epoch %d for evaluation and embeddings (%s)", tr["best_epoch"],
+             "best selection rank%" if len(sel_video_idx) else "last epoch")
     _plot_curves(tr["history"], out_dir) if tr["history"] else None
 
     # ---- final sanity checks (trained vs random-init, aligned vs misaligned) ------
@@ -1450,10 +1594,35 @@ def _run(data_dir: Path, out_dir: Path, cfg: dict, t_start: float, summary: dict
         if len(df):
             df.insert(0, "model", name)
             per_part.append(df)
-    retrieval["note"] = ("Validation participants, emotion-video windows, within-participant pools, "
-                         "time-overlapping windows excluded. e2p = EEG->peripheral, p2e = peripheral->EEG, "
+    # Ablations (trained model, validation windows): remove one body signal, or the
+    # eye-adjacent EEG channels, from every window. A large loss of retrieval means the
+    # matching relies on that input; losing it with both Pupil and frontal EEG removed
+    # points to blink / eye-movement artefacts rather than brain-body coupling.
+    ablations = {}
+    base = _mean_rank(retrieval["trained"])
+    if len(val_video_idx) and base is not None:
+        ch = [cfg["eeg_channels"].index(c) for c in cfg["ablate_eeg_frontal"] if c in cfg["eeg_channels"]]
+        variants = [(f"drop_{m}", {"drop_mods": [m]}) for m in cfg["periph_modalities"]]
+        variants.append(("drop_eeg_frontal", {"drop_ch": ch}))
+        for name, kw in variants:
+            if time.time() > t_start + cfg["time_budget_s"]:
+                log.warning("time budget reached: skipping remaining ablations")
+                break
+            s, _ = evaluate_retrieval(store, val_video_idx, embed(model, store, val_video_idx, device, **kw),
+                                      cfg, misaligned=False)
+            ablations[name] = {k: s.get(k) for k in ("e2p_R@1", "e2p_R@5", "p2e_R@1", "p2e_R@5",
+                                                     "e2p_rank_pct", "p2e_rank_pct")}
+            ablations[name]["mean_rank_pct"] = _mean_rank(s)
+            ablations[name]["delta_rank_pct_vs_full"] = (_mean_rank(s) - base) if _mean_rank(s) is not None else None
+            log.info("ablation %-17s rank%% %.3f (full model %.3f, chance 0.5) | R@1 e2p %.3f",
+                     name, ablations[name]["mean_rank_pct"] or np.nan, base, s.get("e2p_R@1", np.nan))
+    retrieval["ablations"] = ablations
+    retrieval["evaluated_epoch"] = tr["best_epoch"]
+    retrieval["note"] = (f"Validation participants, day {cfg['eval_days']} emotion-video windows, within-participant "
+                         "pools, time-overlapping windows excluded. e2p = EEG->peripheral, p2e = peripheral->EEG, "
                          f"mis_* = misalignment control (target >= {cfg['misalign_shift_s']} s away, "
-                         "true partner removed). Averaged over participants.")
+                         "true partner removed). Averaged over participants. 'trained' = the selected epoch "
+                         "(encoders.pt). ablations: the trained model with one input removed from every window.")
     _write_json(out_dir / "retrieval.json", retrieval)
     if per_part:
         pd.concat(per_part).to_csv(out_dir / "retrieval_per_participant.csv", index=False)
