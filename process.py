@@ -1,11 +1,25 @@
-"""Stage 1: label-free contrastive pre-training of EEG <-> peripheral physiology.
+"""EEG <-> peripheral physiology: contrastive pre-training (Stage 1) and emotion probes (Stage 2).
 
 Research question (whole project): does a latent space learned *without labels*,
 by contrastively aligning EEG with peripheral physiology (ECG, GSR, respiration,
 pupil), encode self-reported arousal/valence -- and emotional state rather than
 participant or video identity?
 
-This stage:
+CONFIG["stage"] chooses what process() runs:
+
+Stage 2 (current): the run-2 encoders, frozen (checkpoints/run2/encoders.pt, split.json).
+  1. loads every emotion-video recording (days 1 and 2) with the checkpoint's own settings;
+  2. confirms the checkpoint reproduces run 2's retrieval, then runs artefact checks:
+     ECG shifted by half a heartbeat, EEG high-passed at 1 Hz, video-level retrieval;
+  3. averages window features per video trial and fits ridge probes for arousal and
+     valence: trained on pretrain participants, penalty chosen on selection
+     participants, scored on validation participants, also with half the video
+     themes held out; baselines = random-weight encoder, EEG band power, body statistics;
+  4. identity probes: video theme (new people) and participant (day 1 -> day 2).
+  Outputs: config.json, windows_index.csv, stage2_trials.csv, stage2_trial_features.npz,
+  stage2_probes.csv, stage2_identity.csv, stage2_results.json, summary.json, run.log.
+
+Stage 1 (GPU runs 1 and 2, produced checkpoints/run2/; code unchanged, not run in Stage 2):
   1. discovers emotion-video (and optional resting-state) recordings,
   2. reads only the needed channels, resamples, robust-normalises, flags defects,
   3. cuts synchronous windows: 4 s EEG / 6 s peripheral, starting together,
@@ -30,7 +44,7 @@ No label is used for training. labels_train.csv is read only to (a) exclude the
 held-out TESTSUBJECT participants and (b) attach the video identifier to each
 window, which Stage 2 needs for its splits.
 
-Outputs in out_dir: config.json, split.json, windows_index.csv, metrics.csv,
+Stage 1 outputs: config.json, split.json, windows_index.csv, metrics.csv,
 training_curves.png, encoders.pt (best epoch), encoders_last.pt, encoders_init.pt, retrieval.json,
 retrieval_per_participant.csv, embeddings.npz, summary.json, run.log.
 """
@@ -67,6 +81,10 @@ from bdf_loader import uV_to_uS  # noqa: E402  (the dataset's own GSR calibratio
 # Configuration: every tunable value lives here and is saved to config.json.  #
 # --------------------------------------------------------------------------- #
 CONFIG = {
+    # Which stage process() runs. 1 = contrastive pre-training (GPU runs 1 and 2);
+    # 2 = probes for arousal / valence on the frozen run-2 encoders. Stage 1 code is
+    # kept unchanged below and runs again by setting this back to 1.
+    "stage": 2,
     "seed": 0,
     # Data selection
     "source": "PREPROCESSED",          # falls back to CURATED only if absent
@@ -141,6 +159,22 @@ CONFIG = {
     "save_embeddings": True,
     # Ablation: electrodes nearest the eyes (blink / eye-movement artefacts)
     "ablate_eeg_frontal": ["Fp1", "Fp2", "AF7", "AF3", "AF4", "AF8", "F9", "F10", "F7", "F8"],
+    # ---- Stage 2 only -----------------------------------------------------------
+    # Committed with the code (habs submit ships the git archive; out/ never reaches the GPU).
+    "s2_checkpoint": "checkpoints/run2/encoders.pt",
+    "s2_split": "checkpoints/run2/split.json",
+    "s2_expected_val_rank_pct": 0.3229,   # run 2 retrieval.json, to confirm the checkpoint loads right
+    "s2_targets": ["rating_arousal", "rating_valence"],
+    "s2_ridge_alphas": [1.0, 10.0, 100.0, 1e3, 1e4, 1e5],
+    "s2_ridge_alpha_default": 100.0,      # used only when there is no selection participant
+    "s2_theme_holdout_frac": 0.5,         # video themes held out entirely for the strict test
+    "s2_min_trials_per_participant": 5,   # for within-participant correlations
+    "s2_bootstrap": 2000,                 # resamples of participants for confidence intervals
+    "s2_bands": {"delta": [1, 4], "theta": [4, 8], "alpha": [8, 13], "beta": [13, 30], "gamma": [30, 45]},
+    # Artefact checks on the validation windows
+    "s2_checks": True,
+    "s2_ecg_shift_s": 0.4,                # about half a heartbeat
+    "s2_eeg_highpass_hz": 1.0,            # removes slow (sweat) drifts from the EEG
     # Time budget (the GPU job is killed at 1 h)
     "time_budget_s": 50 * 60,
     "load_budget_frac": 0.4,
@@ -937,7 +971,8 @@ class WindowStore:
         self.g = math.gcd(int(cfg["eeg_fs"]), int(cfg["periph_fs"]))
         self.se, self.sp = int(cfg["eeg_fs"]) // self.g, int(cfg["periph_fs"]) // self.g
 
-    def batch(self, idx: np.ndarray, rng=None, drop_mods=None, drop_ch=None):
+    def batch(self, idx: np.ndarray, rng=None, drop_mods=None, drop_ch=None, shift_mods=None,
+              eeg_highpass=None):
         """float32 arrays (EEG [B,C,Le], peripheral [B,M,Lp] zeroed where masked,
         mask [B,M]) and the per-window time shift in seconds.
 
@@ -945,7 +980,10 @@ class WindowStore:
         random amount, kept inside the trial's stored segment (so EEG stays inside the
         video); EEG channel dropout; body-signal dropout keeping at least one signal.
         drop_mods / drop_ch (evaluation ablations): body signals / EEG channel indices
-        removed from every window."""
+        removed from every window.
+        shift_mods (Stage 2 check): {body signal: seconds} moves only that signal by the
+        given time inside its segment (the opposite way if it would leave the segment).
+        eeg_highpass (Stage 2 check): scipy SOS filter applied to each EEG window."""
         cfg = self.cfg
         B = len(idx)
         eeg = np.empty((B, len(cfg["eeg_channels"]), self.Le), np.float32)
@@ -964,6 +1002,17 @@ class WindowStore:
                     shift[b] = k / self.g
             eeg[b] = self.seg_eeg[s][:, e:e + self.Le]
             per[b] = self.seg_per[s][self.cols, p:p + self.Lp]
+            for m, ds in (shift_mods or {}).items():
+                if m not in cfg["periph_modalities"]:
+                    continue
+                c = cfg["periph_modalities"].index(m)
+                d, L = int(round(ds * cfg["periph_fs"])), self.seg_per[s].shape[1]
+                q = p + d if 0 <= p + d <= L - self.Lp else p - d
+                if 0 <= q <= L - self.Lp:
+                    per[b, c] = self.seg_per[s][self.cols[c], q:q + self.Lp]
+        if eeg_highpass is not None:
+            from scipy.signal import sosfiltfilt
+            eeg = sosfiltfilt(eeg_highpass, eeg, axis=-1).astype(np.float32)
         mask = self.w_mask[idx][:, self.cols].copy()
         for m in drop_mods or []:
             if m in cfg["periph_modalities"]:
@@ -1405,23 +1454,476 @@ def _plot_curves(history: list[dict], out_dir: Path) -> bool:
 
 
 # --------------------------------------------------------------------------- #
+# Stage 2: probes for arousal / valence on the frozen run-2 encoders           #
+# --------------------------------------------------------------------------- #
+# Everything that decides what the encoders see (preprocessing, windows, model
+# sizes) is taken from the checkpoint's own config, never from CONFIG, so the
+# frozen encoders get exactly the inputs they were trained on.
+S2_FROM_CHECKPOINT = (
+    "source", "eval_days", "video_start_marker_min", "eeg_channels", "periph_modalities", "eeg_fs",
+    "periph_fs", "pupil_interp_fs", "ecg_highpass_hz", "eeg_win_s", "stride_s", "periph_win_s",
+    "periph_lag_s", "clip_z", "eeg_clip_frac", "max_bad_eeg_frac", "bad_window_frac",
+    "min_good_frac_recording", "report_bad_frac", "gsr_calibration_uS", "pupil_valid_mm",
+    "pupil_max_gap_s", "eeg_F1", "eeg_D", "eeg_F2", "eeg_kernel", "periph_widths", "feat_dim", "proj_dim",
+    "dropout", "temperature_init", "mask_same_trial", "misalign_shift_s", "recall_ks", "seed")
+
+
+def _finite(x):
+    """float, or None for NaN / inf / None (keeps the JSON outputs valid)."""
+    return float(x) if x is not None and np.isfinite(x) else None
+
+
+def _load_checkpoint(cfg: dict) -> dict:
+    """Read the frozen Stage 1 checkpoint and copy its input and model settings into cfg."""
+    path = REPO / cfg["s2_checkpoint"]
+    if not path.is_file():
+        raise FileNotFoundError(f"{path} is missing: commit checkpoints/run2/ together with process.py")
+    ckpt = torch.load(path, map_location="cpu", weights_only=False)   # our own file, holds a config dict
+    missing = [k for k in S2_FROM_CHECKPOINT if k not in ckpt["config"]]
+    if missing:
+        raise KeyError(f"checkpoint config lacks {missing}")
+    cfg.update({k: copy.deepcopy(ckpt["config"][k]) for k in S2_FROM_CHECKPOINT})
+    return ckpt
+
+
+def _model_from_checkpoint(ckpt: dict, cfg: dict, device) -> ContrastiveModel:
+    model = ContrastiveModel(cfg)
+    for part in ("eeg_encoder", "periph_encoder", "eeg_head", "periph_head"):
+        getattr(model, part).load_state_dict(ckpt[part])
+    with torch.no_grad():
+        model.logit_scale.copy_(ckpt["logit_scale"])
+    return model.to(device).eval()
+
+
+def handcrafted_features(store: WindowStore, idx: np.ndarray, cfg: dict, bs: int = 512):
+    """Baselines per window: EEG log band power per electrode and band [N, C * bands], and
+    body statistics per signal (mean, SD, slope of the z-scored 6 s window) + its mask [N, 4M]."""
+    freqs = np.fft.rfftfreq(store.Le, 1.0 / cfg["eeg_fs"])
+    in_band = [(freqs >= lo) & (freqs < hi) for lo, hi in cfg["s2_bands"].values()]
+    taper = np.hanning(store.Le).astype(np.float32)
+    t = np.arange(store.Lp, dtype=np.float32) / cfg["periph_fs"]
+    t -= t.mean()
+    bp, body = [], []
+    for s in range(0, len(idx), bs):
+        eeg, per, mask, _ = store.batch(idx[s:s + bs])
+        P = np.abs(np.fft.rfft(eeg * taper, axis=-1)) ** 2
+        bp.append(np.stack([np.log(P[:, :, m].mean(-1) + 1e-6) for m in in_band], -1).reshape(len(eeg), -1))
+        slope = (per * t).sum(-1) / (t ** 2).sum()
+        body.append(np.concatenate([per.mean(-1), per.std(-1), slope, mask], axis=1))
+    return np.concatenate(bp).astype(np.float32), np.concatenate(body).astype(np.float32)
+
+
+def video_level_retrieval(store: WindowStore, idx: np.ndarray, emb: dict) -> dict:
+    """How often the top-ranked candidate comes from the query's own video (any window of
+    that trial), EEG->body and body->EEG, against chance. Averaged over participants."""
+    pids = store.w_pid[idx]
+    acc = {"e2p": [], "p2e": [], "e2p_chance": [], "p2e_chance": []}
+    for p in np.unique(pids):
+        sel = np.flatnonzero(pids == p)
+        if len(sel) < 2:
+            continue
+        S = emb["ze"][sel] @ emb["zp"][sel].T
+        V = store.valid(idx[sel])
+        seg = store.w_seg[idx[sel]]
+        same = seg[:, None] == seg[None, :]
+        for name, SS, VV in (("e2p", S, V), ("p2e", S.T, V.T)):
+            top = np.where(VV, SS, -np.inf).argmax(axis=1)
+            acc[name].append(float(np.mean(seg[top] == seg)))
+            acc[f"{name}_chance"].append(float(np.mean((VV & same).sum(1) / VV.sum(1))))
+    mean = lambda v: float(np.mean(v)) if v else None
+    return {"e2p_R@1": mean(acc["e2p"]), "e2p_chance_R@1": mean(acc["e2p_chance"]),
+            "p2e_R@1": mean(acc["p2e"]), "p2e_chance_R@1": mean(acc["p2e_chance"]),
+            "n_participants": len(acc["e2p"])}
+
+
+def _read_ratings(data_dir: Path) -> pd.DataFrame:
+    """labels_train.csv, one row per (participant, day, start marker); TESTSUBJECT -> missing."""
+    p = data_dir / "labels_train.csv"
+    cols = ["participant_id", "day", "start_marker"]
+    if not p.is_file():
+        log.warning("labels_train.csv not found: no ratings, probes will be empty")
+        return pd.DataFrame(columns=cols)
+    t = pd.read_csv(p, na_values=["TESTSUBJECT"]).dropna(subset=cols)
+    t["participant_id"] = t["participant_id"].astype(str).str.strip()
+    t["day"], t["start_marker"] = t["day"].astype(int), t["start_marker"].astype(int)
+    keep = cols + ["cohort", "rating_arousal", "rating_valence", "rating_dominance", "final_emotion_label"]
+    return t.drop_duplicates(cols)[[c for c in keep if c in t.columns]]
+
+
+def _group_mean(X: np.ndarray, g: np.ndarray, G: int) -> np.ndarray:
+    """Mean of the rows of X per group id g (ids 0..G-1, all present)."""
+    order = np.argsort(g, kind="stable")
+    gs = g[order]
+    starts = np.flatnonzero(np.r_[True, gs[1:] != gs[:-1]])
+    sums = np.add.reduceat(X[order].astype(np.float64), starts, axis=0)
+    counts = np.diff(np.r_[starts, len(gs)])
+    assert len(starts) == G
+    return (sums / counts[:, None]).astype(np.float32)
+
+
+def _standardize(Xtr: np.ndarray, *others: np.ndarray) -> list[np.ndarray]:
+    mu, sd = Xtr.mean(0), Xtr.std(0)
+    sd[sd < 1e-8] = 1.0
+    return [(X - mu) / sd for X in (Xtr, *others)]
+
+
+def _ridge_path(Xtr: np.ndarray, Ytr: np.ndarray, alphas) -> tuple[dict, np.ndarray]:
+    """Ridge regression on standardised X for several penalties from one eigendecomposition:
+    {alpha: weights}, and the intercept (training mean of Y)."""
+    ym = Ytr.mean(0)
+    lam, V = np.linalg.eigh(Xtr.T @ Xtr)
+    VtXtY = V.T @ (Xtr.T @ (Ytr - ym))
+    shape = (-1,) + (1,) * (VtXtY.ndim - 1)
+    return {a: V @ (VtXtY / (lam + a).reshape(shape)) for a in alphas}, ym
+
+
+def _person_center(X: np.ndarray, pids: np.ndarray) -> np.ndarray:
+    """Subtract each participant's mean feature vector (features only, no labels used)."""
+    out = X.astype(np.float64, copy=True)
+    for p in np.unique(pids):
+        m = pids == p
+        out[m] -= out[m].mean(0)
+    return out
+
+
+def _pearson(a: np.ndarray, b: np.ndarray) -> float:
+    if len(a) < 3 or np.std(a) < 1e-12 or np.std(b) < 1e-12:
+        return float("nan")
+    return float(np.corrcoef(a, b)[0, 1])
+
+
+def ridge_probe(X, y, tr, se, te, cfg):
+    """Fit on trials tr, choose alpha by pooled r on selection trials se, predict trials te."""
+    Xtr, Xse, Xte = _standardize(X[tr], X[se], X[te])
+    Ws, b = _ridge_path(Xtr, y[tr], [*cfg["s2_ridge_alphas"], cfg["s2_ridge_alpha_default"]])
+    alpha, best = cfg["s2_ridge_alpha_default"], -np.inf
+    if se.sum() >= 3:
+        for a in cfg["s2_ridge_alphas"]:
+            r = _pearson(y[se], Xse @ Ws[a] + b)
+            if np.isfinite(r) and r > best:
+                best, alpha = r, a
+    return Xte @ Ws[alpha] + b, alpha
+
+
+def ridge_classifier(X, labels, tr, se, te, cfg):
+    """One-vs-rest ridge classifier (argmax of ridge on one-hot targets); alpha chosen by
+    accuracy on se when there are selection trials, else the default."""
+    classes = np.unique(labels[tr])
+    Y = (labels[tr][:, None] == classes[None, :]).astype(np.float64)
+    Xtr, Xse, Xte = _standardize(X[tr], X[se], X[te])
+    Ws, b = _ridge_path(Xtr, Y, [*cfg["s2_ridge_alphas"], cfg["s2_ridge_alpha_default"]])
+
+    def predict(a, Xq):
+        return classes[np.argmax(Xq @ Ws[a] + b, axis=1)]
+
+    alpha = cfg["s2_ridge_alpha_default"]
+    if se.sum() >= 3:
+        alpha = max((float(np.mean(predict(a, Xse) == labels[se])), a) for a in cfg["s2_ridge_alphas"])[1]
+    return predict(alpha, Xte), alpha
+
+
+def _regression_scores(y: np.ndarray, yhat: np.ndarray, pids: np.ndarray, cfg: dict) -> dict:
+    """Pooled r and R^2, and the mean within-participant r with a bootstrap 95 % CI over
+    participants. The within-participant r ignores differences in each person's average
+    rating, so it measures tracking of state from trial to trial."""
+    rs = []
+    for p in np.unique(pids):
+        m = pids == p
+        if m.sum() >= cfg["s2_min_trials_per_participant"]:
+            r = _pearson(y[m], yhat[m])
+            if np.isfinite(r):
+                rs.append(r)
+    rs = np.array(rs)
+    lo = hi = None
+    if len(rs) >= 2:
+        rng = np.random.default_rng(cfg["seed"])
+        boot = rs[rng.integers(0, len(rs), (cfg["s2_bootstrap"], len(rs)))].mean(axis=1)
+        lo, hi = float(np.percentile(boot, 2.5)), float(np.percentile(boot, 97.5))
+    sst = float(((y - y.mean()) ** 2).sum())
+    return {"n_test_trials": int(len(y)), "n_test_participants": int(len(rs)),
+            "within_r": _finite(rs.mean()) if len(rs) else None, "within_r_ci95_low": lo, "within_r_ci95_high": hi,
+            "n_participants_r_positive": int((rs > 0).sum()), "pooled_r": _finite(_pearson(y, yhat)),
+            "r2": _finite(1 - float(((y - yhat) ** 2).sum()) / sst) if sst > 0 else None}
+
+
+def _run_stage2(data_dir: Path, out_dir: Path, cfg: dict, t_start: float, summary: dict) -> None:
+    """Stage 2: does the frozen run-2 space encode arousal and valence?
+
+    1. load encoders.pt and the participant split from checkpoints/run2/;
+    2. load every emotion-video recording (days 1 and 2) with the checkpoint's settings;
+    3. confirm the checkpoint reproduces run 2's retrieval, then run the artefact checks;
+    4. average window features per video trial and fit ridge probes on pretrain trials,
+       choose the penalty on selection trials, test on validation trials (new people),
+       and on validation trials of held-out video themes (new people and new videos);
+    5. identity probes: video theme (new people) and participant (day 1 -> day 2)."""
+    random.seed(cfg["seed"])
+    np.random.seed(cfg["seed"])
+    ckpt = _load_checkpoint(cfg)
+    cfg["use_resting"] = False          # resting state has no ratings
+    log.info("Stage 2 | %s (epoch %s, selection rank%% %s) | torch %s | data %s", cfg["s2_checkpoint"],
+             ckpt.get("epoch"), ckpt.get("selection_rank_pct"), torch.__version__, data_dir)
+
+    # ---- discovery and the Stage 1 split ------------------------------------------
+    tables = _read_tables(data_dir)
+    for note in tables["notes"]:
+        log.warning(note)
+    recs, disc = discover_recordings(data_dir, cfg, tables["test_ids"])
+    log.info("discovery: %d BDFs under %s; selected %d %s; excluded %s", disc["all_bdfs"], disc["root"],
+             disc["selected"], disc["selected_by_task"], disc["excluded"])
+    if not recs:
+        raise RuntimeError(f"no recordings selected under {disc['root']}")
+    mode = "smoke" if len(recs) <= cfg["smoke_max_recordings"] else "full"
+    if mode == "smoke":
+        cfg["n_workers"] = cfg["smoke_overrides"]["n_workers"]
+    cfg["_end_marker"] = tables["end_marker"]
+    saved_cfg = {k: v for k, v in cfg.items() if not k.startswith("_")}
+    saved_cfg.update({"mode": mode, "torch_version": torch.__version__, "checkpoint_epoch": ckpt.get("epoch")})
+    _write_json(out_dir / "config.json", saved_cfg)
+    summary.update({"mode": mode, "discovery": disc,
+                    "checkpoint": {"path": cfg["s2_checkpoint"], "epoch": ckpt.get("epoch"),
+                                   "selection_rank_pct": ckpt.get("selection_rank_pct")}})
+
+    split = json.loads((REPO / cfg["s2_split"]).read_text(encoding="utf-8"))
+    split_of = {p: k for k in ("pretrain", "selection", "validation") for p in split.get(k, [])}
+    unassigned = sorted({r["participant_id"] for r in recs} - set(split_of), key=_pid_key)
+    if unassigned:
+        log.warning("%d participant(s) not in %s, left out of the probes: %s", len(unassigned), cfg["s2_split"],
+                    unassigned)
+
+    # ---- loading and windows (same code and settings as Stage 1) -------------------
+    results, lstats = load_all(recs, cfg, t_start + cfg["load_budget_frac"] * cfg["time_budget_s"])
+    ok = [r for r in results if r["ok"]]
+    lstats.update({"n_loaded_ok": len(ok),
+                   "skipped": [{"recording": r["rec"]["rec_id"], "reason": r["reason"]} for r in results if not r["ok"]]})
+    log.info("loading: %d/%d recordings ok in %.0f s", len(ok), lstats["n_found"], lstats["wall_s"])
+    summary["loading"] = lstats
+    store = WindowStore(results, tables, cfg)
+    del results
+    if store.N == 0:
+        raise RuntimeError("no usable windows after loading")
+    store.index.insert(1, "split", store.index["participant_id"].map(split_of).fillna("unassigned"))
+    store.index.drop(columns=[c for c in store.index.columns if c.startswith("_")]).to_csv(
+        out_dir / "windows_index.csv", index=False)
+    log.info("windows: %d %s", store.N, store.index["split"].value_counts().to_dict())
+
+    # ---- frozen encoders and embeddings ---------------------------------------------
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    log.info("device: %s%s", device, f" ({torch.cuda.get_device_name(0)})" if device.type == "cuda" else "")
+    model = _model_from_checkpoint(ckpt, cfg, device)
+    _seed_everything(cfg["seed"])
+    random_model = ContrastiveModel(cfg).to(device).eval()   # same seed and order as Stage 1's baseline
+    all_idx = np.arange(store.N)
+    emb_tr, emb_rd = embed(model, store, all_idx, device), embed(random_model, store, all_idx, device)
+    summary.update({"device": str(device), "windows": int(store.N)})
+
+    # ---- 1. does the checkpoint reproduce run 2? ------------------------------------
+    split_w = store.index["split"].to_numpy()
+    in_eval = store.index["day"].isin(cfg["eval_days"]).to_numpy() & store.w_video_task
+    val_idx = np.flatnonzero(in_eval & (split_w == "validation"))
+    sel_idx = np.flatnonzero(in_eval & (split_w == "selection"))
+    check: dict = {}
+    for name, emb in (("trained", emb_tr), ("random_init", emb_rd)):
+        check[name], _ = evaluate_retrieval(store, val_idx, {k: v[val_idx] for k, v in emb.items()}, cfg)
+    s_sel, _ = evaluate_retrieval(store, sel_idx, {k: v[sel_idx] for k, v in emb_tr.items()}, cfg, misaligned=False)
+    check.update({"validation_rank_pct": _mean_rank(check["trained"]),
+                  "validation_rank_pct_run2": cfg["s2_expected_val_rank_pct"],
+                  "selection_rank_pct": _mean_rank(s_sel),
+                  "selection_rank_pct_in_checkpoint": ckpt.get("selection_rank_pct")})
+    log.info("checkpoint check: validation rank%% %s (run 2: %s) | selection rank%% %s (checkpoint: %s)%s",
+             check["validation_rank_pct"], check["validation_rank_pct_run2"], check["selection_rank_pct"],
+             check["selection_rank_pct_in_checkpoint"],
+             "" if mode == "full" else " -- only comparable on the full dataset")
+
+    # ---- 2. artefact checks on the validation windows -------------------------------
+    checks: dict = {}
+    base = check["validation_rank_pct"]
+    if cfg["s2_checks"] and len(val_idx) and base is not None:
+        from scipy.signal import butter
+        sos = butter(4, cfg["s2_eeg_highpass_hz"], btype="highpass", fs=cfg["eeg_fs"], output="sos")
+        variants = {"ecg_removed": {"drop_mods": ["ECG"]},
+                    "ecg_shifted": {"shift_mods": {"ECG": cfg["s2_ecg_shift_s"]}},
+                    "gsr_removed": {"drop_mods": ["GSR"]},
+                    "eeg_highpass": {"eeg_highpass": sos},
+                    "eeg_highpass_gsr_removed": {"eeg_highpass": sos, "drop_mods": ["GSR"]}}
+        for name, kw in variants.items():
+            s, _ = evaluate_retrieval(store, val_idx, embed(model, store, val_idx, device, **kw), cfg, misaligned=False)
+            r = _mean_rank(s)
+            checks[name] = {"rank_pct": r, "delta_vs_full": (r - base) if r is not None else None}
+            log.info("check %-25s rank%% %.4f (full model %.4f, change %+.4f)", name, r or np.nan, base,
+                     (r - base) if r is not None else np.nan)
+        d_drop, d_shift = checks["ecg_removed"]["delta_vs_full"], checks["ecg_shifted"]["delta_vs_full"]
+        hp, hp_gsr = checks["eeg_highpass"]["rank_pct"], checks["eeg_highpass_gsr_removed"]["rank_pct"]
+        checks["heartbeat_ratio"] = _finite(d_shift / d_drop) if d_drop and d_drop > 0.002 else None
+        checks["gsr_contribution"] = checks["gsr_removed"]["delta_vs_full"]
+        checks["gsr_contribution_after_highpass"] = (hp_gsr - hp) if None not in (hp, hp_gsr) else None
+        for name, emb in (("video_level", emb_tr), ("video_level_random_init", emb_rd)):
+            checks[name] = video_level_retrieval(store, val_idx, {k: v[val_idx] for k, v in emb.items()})
+        checks["note"] = (
+            "Rank percentiles on validation day-1 video windows (lower is better, 0.5 = chance). heartbeat_ratio = "
+            f"loss from shifting ECG by {cfg['s2_ecg_shift_s']} s / loss from removing ECG: near 1 = the match is "
+            "locked to individual heartbeats (cardiac artefact or heartbeat-evoked potential), near 0 = it uses "
+            "slower heart information. gsr_contribution_after_highpass << gsr_contribution = the GSR link came "
+            f"from slow EEG drifts below {cfg['s2_eeg_highpass_hz']} Hz (sweat artefact). The encoder never saw "
+            "high-passed EEG, so eeg_highpass also measures that input change. video_level: top match from the "
+            "query's own video.")
+        log.info("heartbeat ratio %s | GSR contribution %.4f -> %s after high-pass | video-level R@1 e2p %s "
+                 "(chance %s)", checks["heartbeat_ratio"], checks["gsr_contribution"] or np.nan,
+                 checks["gsr_contribution_after_highpass"], checks["video_level"]["e2p_R@1"],
+                 checks["video_level"]["e2p_chance_R@1"])
+
+    # ---- 3. one row per video trial: labels + averaged window features --------------
+    vid = np.flatnonzero(store.w_video_task & (split_w != "unassigned"))
+    if not len(vid):
+        raise RuntimeError("no emotion-video windows from participants in the split")
+    sub = store.index.iloc[vid]
+    g = sub.groupby(["participant_id", "day", "trial_idx"], sort=True).ngroup().to_numpy()
+    G = int(g.max()) + 1
+    trials = (sub.assign(_g=g).groupby("_g", sort=True)
+              .agg(participant_id=("participant_id", "first"), split=("split", "first"), day=("day", "first"),
+                   trial_idx=("trial_idx", "first"), start_marker=("start_marker", "first"),
+                   video=("video", "first"), video_theme=("video_theme", "first"),
+                   n_windows=("window_id", "size"))
+              .reset_index(drop=True))
+    trials = trials.merge(_read_ratings(data_dir), on=["participant_id", "day", "start_marker"], how="left")
+    bp, body = handcrafted_features(store, vid, cfg)
+    feats = {"eeg_trained": _group_mean(emb_tr["fe"][vid], g, G),
+             "eeg_random": _group_mean(emb_rd["fe"][vid], g, G),
+             "eeg_bandpower": _group_mean(bp, g, G),
+             "body_trained": _group_mean(emb_tr["fp"][vid], g, G),
+             "body_stats": _group_mean(body, g, G)}
+    feats["eeg+body_trained"] = np.hstack([feats["eeg_trained"], feats["body_trained"]])
+    trials.to_csv(out_dir / "stage2_trials.csv", index=False)
+    np.savez_compressed(out_dir / "stage2_trial_features.npz",
+                        **{k.replace("+", "_"): v.astype(np.float16) for k, v in feats.items()})
+    n_rated = {t: int(trials[t].notna().sum()) for t in cfg["s2_targets"] if t in trials}
+    log.info("trials: %d (%s), rated %s; features %s", len(trials), trials["split"].value_counts().to_dict(),
+             n_rated, {k: v.shape[1] for k, v in feats.items()})
+
+    # ---- 4. arousal / valence probes --------------------------------------------------
+    n = len(trials)
+    pids_t, split_t = trials["participant_id"].to_numpy(), trials["split"].to_numpy()
+    themes = trials["video_theme"]
+    uniq = sorted(themes.dropna().unique())
+    perm = np.random.default_rng(cfg["seed"] + 3).permutation(len(uniq))
+    held = {uniq[i] for i in perm[:int(round(cfg["s2_theme_holdout_frac"] * len(uniq)))]}
+    has_theme, is_held = themes.notna().to_numpy(), themes.isin(held).to_numpy()
+    protocols = {"new_people": (np.ones(n, bool), np.ones(n, bool)),
+                 "new_people_new_themes": (has_theme & ~is_held, has_theme & is_held)}
+    rows = []
+    for target in cfg["s2_targets"]:
+        if target not in trials:
+            continue
+        y = trials[target].to_numpy(dtype=float)
+        has = np.isfinite(y)
+        for proto, (tr_ok, te_ok) in protocols.items():
+            tr = has & tr_ok & (split_t == "pretrain")
+            se = has & te_ok & (split_t == "selection")
+            te = has & te_ok & (split_t == "validation")
+            for centring in ("raw", "person_centred"):
+                for name, X in feats.items():
+                    row = {"target": target, "protocol": proto, "centring": centring, "features": name,
+                           "n_train_trials": int(tr.sum()), "n_selection_trials": int(se.sum())}
+                    if tr.sum() < 10 or te.sum() < 3:
+                        rows.append(row | {"note": "too few trials"})
+                        continue
+                    Xc = _person_center(X, pids_t) if centring == "person_centred" else X.astype(np.float64)
+                    yhat, alpha = ridge_probe(Xc, y, tr, se, te, cfg)
+                    rows.append(row | {"alpha": alpha} | _regression_scores(y[te], yhat, pids_t[te], cfg))
+    probes = pd.DataFrame(rows)
+    probes.to_csv(out_dir / "stage2_probes.csv", index=False)
+    def fmt(x):
+        try:
+            return f"{float(x):+.3f}" if np.isfinite(float(x)) else "n/a"
+        except (TypeError, ValueError):
+            return "n/a"
+
+    for (target, proto, centring), grp in probes.groupby(["target", "protocol", "centring"], sort=False):
+        log.info("probe %s | %s | %s", target, proto, centring)
+        for r in grp.to_dict("records"):
+            if fmt(r.get("within_r")) == "n/a":
+                log.info("    %-17s %s", r["features"], r.get("note") or "no score")
+                continue
+            log.info("    %-17s within-person r %s [%s, %s] (%d/%d people r>0) | pooled r %s | alpha %g",
+                     r["features"], fmt(r["within_r"]), fmt(r["within_r_ci95_low"]), fmt(r["within_r_ci95_high"]),
+                     r["n_participants_r_positive"], r["n_test_participants"], fmt(r["pooled_r"]), r["alpha"])
+
+    # ---- 5. what else the space encodes: video theme and participant identity -------
+    ident = []
+    lab_theme = themes.fillna("").to_numpy()
+    tr = has_theme & (split_t == "pretrain")
+    se = has_theme & (split_t == "selection")
+    if tr.sum() >= 10:
+        classes = np.unique(lab_theme[tr])
+        te = has_theme & (split_t == "validation") & np.isin(lab_theme, classes)
+        major = pd.Series(lab_theme[tr]).value_counts().index[0]
+        for name, X in feats.items():
+            if te.sum() < 3:
+                break
+            pred, alpha = ridge_classifier(X.astype(np.float64), lab_theme, tr, se, te, cfg)
+            ident.append({"probe": "video_theme (new people)", "features": name, "alpha": alpha,
+                          "n_classes": int(len(classes)), "n_test_trials": int(te.sum()),
+                          "accuracy": float(np.mean(pred == lab_theme[te])), "chance_uniform": 1.0 / len(classes),
+                          "chance_majority": float(np.mean(lab_theme[te] == major))})
+    day_t = trials["day"].to_numpy()
+    both = [p for p in np.unique(pids_t[split_t == "validation"])
+            if ((pids_t == p) & (day_t == 1)).any() and ((pids_t == p) & (day_t == 2)).any()]
+    if len(both) >= 2:
+        inb = np.isin(pids_t, both)
+        tr, te = inb & (day_t == 1), inb & (day_t == 2)
+        for name, X in feats.items():
+            pred, alpha = ridge_classifier(X.astype(np.float64), pids_t, tr, np.zeros(n, bool), te, cfg)
+            ident.append({"probe": "participant (day 1 -> day 2)", "features": name, "alpha": alpha,
+                          "n_classes": len(both), "n_test_trials": int(te.sum()),
+                          "accuracy": float(np.mean(pred == pids_t[te])), "chance_uniform": 1.0 / len(both),
+                          "chance_majority": None})
+    ident_df = pd.DataFrame(ident)
+    ident_df.to_csv(out_dir / "stage2_identity.csv", index=False)
+    for r in ident:
+        log.info("identity %-29s %-17s accuracy %.3f (chance %.3f, %d classes)", r["probe"], r["features"],
+                 r["accuracy"], r["chance_uniform"], r["n_classes"])
+
+    _write_json(out_dir / "stage2_results.json", {
+        "checkpoint_check": check, "artefact_checks": checks,
+        "probes": json.loads(probes.to_json(orient="records")),
+        "identity": json.loads(ident_df.to_json(orient="records")),
+        "trials": {"n": n, "per_split": trials["split"].value_counts().to_dict(), "rated": n_rated},
+        "theme_split": {"n_themes": len(uniq), "held_out": sorted(held)},
+        "note": ("Trial features = mean of the window features of each video (EEG 4 s windows, body 6 s windows). "
+                 "Probes: ridge on standardised features, fit on pretrain trials, penalty chosen on selection "
+                 "trials, scored on validation trials (people never trained on). new_people_new_themes also "
+                 "holds out half the video themes. person_centred: each participant's mean feature vector removed. "
+                 "within_r: mean over validation participants of the per-person correlation between predicted "
+                 "and reported rating (95 % bootstrap CI over participants); compare eeg_trained with "
+                 "eeg_random and eeg_bandpower.")})
+    summary.update({"trials": int(n), "rated": n_rated, "unassigned_participants": unassigned})
+    log.info("Stage 2 done in %.0f s", time.time() - t_start)
+
+
+# --------------------------------------------------------------------------- #
 # Entry point                                                                 #
 # --------------------------------------------------------------------------- #
 def process(data_dir: Path, out_dir: Path) -> None:
-    """Stage 1 pipeline: discover -> load -> window -> contrastive pre-training ->
-    retrieval sanity checks. All artefacts are written to out_dir."""
+    """Runs the stage chosen by CONFIG["stage"]. Stage 1: discover -> load -> window ->
+    contrastive pre-training -> retrieval sanity checks. Stage 2: load the frozen run-2
+    encoders -> embed every video trial -> probes for arousal / valence + checks.
+    All artefacts are written to out_dir."""
     t_start = time.time()
     data_dir, out_dir = Path(data_dir), Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     _setup_logging(out_dir)
     cfg = copy.deepcopy(CONFIG)
-    summary: dict = {"status": "started"}
+    summary: dict = {"status": "started", "stage": cfg["stage"]}
     try:
-        _run(data_dir, out_dir, cfg, t_start, summary)
+        if cfg["stage"] == 1:
+            _run_stage1(data_dir, out_dir, cfg, t_start, summary)
+        elif cfg["stage"] == 2:
+            _run_stage2(data_dir, out_dir, cfg, t_start, summary)
+        else:
+            raise ValueError(f"CONFIG['stage'] must be 1 or 2, not {cfg['stage']!r}")
         summary["status"] = "ok"
     except Exception as exc:
         summary["status"] = f"failed: {type(exc).__name__}: {exc}"
-        log.exception("Stage 1 failed")
+        log.exception("Stage %s failed", cfg["stage"])
         raise
     finally:
         summary["elapsed_s"] = round(time.time() - t_start, 1)
@@ -1429,7 +1931,8 @@ def process(data_dir: Path, out_dir: Path) -> None:
         log.info("summary.json written (status: %s, %.0f s)", summary["status"], summary["elapsed_s"])
 
 
-def _run(data_dir: Path, out_dir: Path, cfg: dict, t_start: float, summary: dict) -> None:
+def _run_stage1(data_dir: Path, out_dir: Path, cfg: dict, t_start: float, summary: dict) -> None:
+    """Stage 1 (not run while CONFIG["stage"] == 2). Produced checkpoints/run2/."""
     # CUDA is not touched until loading is done: the loader forks worker processes.
     random.seed(cfg["seed"])
     np.random.seed(cfg["seed"])
